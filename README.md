@@ -10,6 +10,8 @@ model running on your own machine.
   symbols are skipped, and file paths are shortened to file names.
 - **Never in the way:** playback runs in the background, and sending your next
   prompt stops it.
+- **Several tabs:** each Claude Code session keeps its own reply. Replies from
+  different tabs take turns instead of talking over each other.
 - **Replay:** hear the last reply again, one section of it, or any text you
   select on screen.
 - **Your keys, your desktop:** keyboard shortcuts for replay, reading a
@@ -74,17 +76,33 @@ which runs the command without sending anything to Claude:
 
 | Command | Does |
 |---|---|
-| `cc-speak replay` | read the last reply again |
-| `cc-speak sections` | list the last reply's sections, numbered |
+| `cc-speak replay` | read this tab's last reply again |
+| `cc-speak sections` | list that reply's sections, numbered |
 | `cc-speak replay 3` | read only section 3 |
+| `cc-speak sessions` | list the sessions with a saved reply, numbered |
+| `cc-speak replay -s 2` | replay session 2's reply (`sections -s 2` lists its sections) |
 | `cc-speak selection` | read the selected text, or else the clipboard |
-| `cc-speak stop` | stop speaking |
+| `cc-speak stop` | stop all speaking |
 | `cc-speak off` / `on` | turn the automatic reading off or on |
 | `cc-speak status` | show whether it is on, Kokoro, the player and your desktop |
 | `cc-speak say "text"` | read any text, cleaned up the same way |
 
 Stopping the Kokoro container also stops the reading: the hook stays silent when
 Kokoro is not reachable.
+
+### Several Claude Code tabs
+
+Each session's last reply is saved separately, along with the terminal it runs
+in:
+
+- `cc-speak replay` (with `!` inside Claude Code) replays the reply of the tab
+  you type it in. From a keyboard shortcut, which belongs to no tab, it replays
+  the newest reply of any session.
+- When two tabs finish at about the same time, the second reply waits for the
+  first to end. A new reply in the same tab replaces that tab's earlier one.
+- Sending a prompt stops only that tab's speech. `cc-speak stop` stops everything.
+- When the reading switches to another session, it first says the
+  project folder's name, such as "From my-app." Set `"announce": false` in the config file to turn that off.
 
 ## Keyboard shortcuts
 
@@ -158,6 +176,7 @@ override the file, which is handy for one session:
 | `voice` | `CC_SPEAK_VOICE` | `af_heart` | any Kokoro voice, e.g. `af_bella`, `am_michael`, `bf_emma` |
 | `speed` | `CC_SPEAK_SPEED` | `1.0` | e.g. `0.9` for slower speech |
 | `max_chars` | `CC_SPEAK_MAX_CHARS` | `0` | stop near this many characters; `0` reads the whole reply |
+| `announce` | | `true` | say the project name ("From my-app.") when the reading switches to another session |
 | | `CC_SPEAK` | `1` | `0` turns the hook off for one session, e.g. for `claude -p` scripts |
 
 Prefer the config file over Claude Code's `env` settings: keyboard shortcuts run
@@ -171,8 +190,9 @@ The plugin adds two hooks. When Claude finishes a reply, the `Stop` hook gets
 its text, removes what does not make sense spoken, and starts a background
 process that streams audio from Kokoro-FastAPI into the player. The hook returns
 at once, so Claude Code never waits. When you send a prompt, the
-`UserPromptSubmit` hook stops any playback still running. The last reply is kept
-in `~/.local/state/cc-speak/` for replay.
+`UserPromptSubmit` hook stops that session's playback. A lock makes replies
+from different sessions take turns. Each session's last reply is kept in
+`~/.local/state/cc-speak/sessions/` for replay, for a week.
 
 ## License
 

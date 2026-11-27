@@ -3,13 +3,15 @@
 
 Plugin hooks (hooks/hooks.json):
   Stop: "cc-speak hook" speaks the reply that just finished
-  UserPromptSubmit: "cc-speak stop" cuts playback when you send the next prompt
+  UserPromptSubmit: "cc-speak prompt" stops that session's speech when you send a prompt
 
 Commands (in a terminal, from a keyboard shortcut, or "! cc-speak replay" in Claude Code):
-  cc-speak replay [N]          the last reply again, or only its section N
-  cc-speak sections            list the last reply's sections, numbered
+  cc-speak replay [N]          this tab's last reply again, or only its section N
+  cc-speak sections            list that reply's sections, numbered
+  cc-speak sessions            list the sessions with a saved reply, numbered
+  cc-speak replay -s 2 [N]     replay session 2 instead (also: sections -s 2)
   cc-speak selection           the selected text (else the clipboard)
-  cc-speak stop                stop speaking
+  cc-speak stop                stop all speaking
   cc-speak on | off | status   turn the automatic reading on or off
   cc-speak say TEXT            read any text, cleaned up the same way
   cc-speak install-cli         put a cc-speak command in ~/.local/bin
@@ -38,6 +40,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -50,10 +53,12 @@ CONFIG_DIR = os.path.join(CONFIG_BASE, "cc-speak")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "cc-speak")
 OFF_FLAG = os.path.join(STATE_DIR, "off")
-LAST_REPLY = os.path.join(STATE_DIR, "last-reply.md")
+SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")  # last reply of each Claude Code session
+LAST_SPOKEN = os.path.join(STATE_DIR, "last-spoken")  # session the last automatic reading came from
 SCRIPT_PATH = os.path.join(STATE_DIR, "script-path")  # where the plugin lives now
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR
-PID_FILE = os.path.join(RUN_DIR, "cc-speak.pid")
+PLAY_DIR = os.path.join(RUN_DIR, "cc-speak-playing")  # one pid file per source of speech
+LOCK_FILE = os.path.join(RUN_DIR, "cc-speak.lock")  # replies from different sessions take turns
 CLI = os.path.join(HOME, ".local", "bin", "cc-speak.cmd" if IS_WIN else "cc-speak")
 
 DEFAULTS = {
@@ -61,6 +66,8 @@ DEFAULTS = {
     "voice": "af_heart",
     "speed": 1.0,
     "max_chars": 0,
+    # Say "From <project>." when the reading switches to another Claude Code session
+    "announce": True,
     # Neutral key syntax: modifiers (super, ctrl, alt, shift) and a key, joined
     # by "+". "super" is the Windows key, or Command on macOS. "" disables one.
     "shortcuts": {
@@ -241,23 +248,55 @@ def my_group():
     return os.getpid() if IS_WIN else os.getpgid(0)
 
 
-def stop_playback():
+def pid_path(key):
+    return os.path.join(PLAY_DIR, re.sub(r"[^\w.-]", "_", key) + ".pid")
+
+
+def kill_group(pid):
     try:
-        with open(PID_FILE) as f:
-            pid = int(f.read().strip())
         if IS_WIN:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
         else:
             os.killpg(pid, signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
-    try:
-        os.remove(PID_FILE)
     except OSError:
         pass
 
 
-def play(text):
+def stop_playback(key=None):
+    """Stop the speech started for `key` (one Claude Code session), or all of it."""
+    try:
+        names = os.listdir(PLAY_DIR)
+    except OSError:
+        return
+    target = os.path.basename(pid_path(key)) if key else None
+    for name in names:
+        if target and name != target:
+            continue
+        path = os.path.join(PLAY_DIR, name)
+        try:
+            with open(path) as f:
+                kill_group(int(f.read().strip()))
+        except (OSError, ValueError):
+            pass
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def wait_turn():
+    """Hold a lock while speaking, so replies from different sessions take turns
+    instead of talking over each other. The lock goes when this process exits."""
+    if IS_WIN:
+        return None
+    import fcntl
+    os.makedirs(RUN_DIR, exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def play(text, key):
     """Fetch speech from Kokoro and play it. Runs detached, in its own process group."""
     player = find_player()
     if not player:
@@ -271,6 +310,7 @@ def play(text):
         CFG["url"] + "/v1/audio/speech", data=body, headers={"Content-Type": "application/json"}
     )
     try:
+        wait_turn()
         if mode == "stream":
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE)
             try:
@@ -300,29 +340,32 @@ def play(text):
         pass
     finally:
         try:
-            with open(PID_FILE) as f:
+            with open(pid_path(key)) as f:
                 if int(f.read().strip()) == my_group():
-                    os.remove(PID_FILE)
+                    os.remove(pid_path(key))
         except (OSError, ValueError):
             pass
 
 
-def speak_detached(text):
-    """Start playback in the background and return at once, so Claude Code never waits."""
-    stop_playback()
+def speak_detached(text, key="manual", interrupt=True):
+    """Start playback in the background and return at once, so Claude Code never waits.
+
+    interrupt=True (a command or key press) stops all speech first. Otherwise only
+    this session's earlier speech stops, and other sessions' speech finishes first."""
+    stop_playback(None if interrupt else key)
     if not find_player():
         fail("no audio player found: install mpv (or ffplay)")
-    os.makedirs(RUN_DIR, exist_ok=True)
+    os.makedirs(PLAY_DIR, exist_ok=True)
     kwargs = {}
     if IS_WIN:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     else:
         kwargs["start_new_session"] = True
     child = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "_play"],
+        [sys.executable, os.path.abspath(__file__), "_play", key],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs
     )
-    with open(PID_FILE, "w") as f:
+    with open(pid_path(key), "w") as f:
         f.write(str(child.pid))  # session leader: its pid is the process group id
     child.stdin.write(text.encode())
     child.stdin.close()
@@ -374,6 +417,113 @@ def speak_checked(text):
         fail(f"Kokoro is not running at {CFG['url']}; start its container")
     if text:
         speak_detached(text)
+
+
+# ---------- sessions ----------
+
+def my_tty():
+    """The terminal of the nearest ancestor that has one: the Claude Code tab that
+    ran this hook or "! cc-speak" command. Empty from a keyboard shortcut."""
+    if IS_WIN:
+        return ""
+    pid = os.getpid()
+    for _ in range(10):
+        out = run_out(["ps", "-o", "ppid=,tty=", "-p", str(pid)]).split()
+        if len(out) < 2:
+            return ""
+        if out[1] not in ("?", "??", "-"):
+            return out[1]
+        pid = int(out[0])
+        if pid <= 1:
+            return ""
+    return ""
+
+
+def session_file(sid):
+    return os.path.join(SESSIONS_DIR, re.sub(r"[^\w.-]", "_", sid) + ".json")
+
+
+def save_session(event, reply):
+    sid = event.get("session_id") or "unknown"
+    os.makedirs(SESSIONS_DIR, exist_ok=True)
+    data = {"session_id": sid, "cwd": event.get("cwd") or "", "tty": my_tty(),
+            "time": time.time(), "reply": reply}
+    with open(session_file(sid), "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    week_ago = time.time() - 7 * 86400
+    for name in os.listdir(SESSIONS_DIR):
+        path = os.path.join(SESSIONS_DIR, name)
+        try:
+            if os.path.getmtime(path) < week_ago:
+                os.remove(path)
+        except OSError:
+            pass
+    return data
+
+
+def load_sessions():
+    """Saved sessions, newest first."""
+    out = []
+    try:
+        names = os.listdir(SESSIONS_DIR)
+    except OSError:
+        return out
+    for name in names:
+        try:
+            with open(os.path.join(SESSIONS_DIR, name), encoding="utf-8") as f:
+                out.append(json.load(f))
+        except (OSError, ValueError):
+            pass
+    return sorted(out, key=lambda d: d.get("time", 0), reverse=True)
+
+
+def pick_session(n=None):
+    """Session n from "cc-speak sessions", else this tab's, else the newest."""
+    sessions = load_sessions()
+    if not sessions:
+        fail("no reply saved yet")
+    if n is not None:
+        if not 1 <= n <= len(sessions):
+            fail(f"pick a session from 1 to {len(sessions)} (cc-speak sessions)")
+        return sessions[n - 1]
+    tty = my_tty()
+    for s in sessions:
+        if tty and s.get("tty") == tty:
+            return s
+    return sessions[0]
+
+
+def project(session):
+    return os.path.basename(session.get("cwd", "").rstrip("/\\")) or "another session"
+
+
+def announcement(session):
+    """"From <project>. " when the reading switches to a different session."""
+    try:
+        with open(LAST_SPOKEN, encoding="utf-8") as f:
+            last = f.read().strip()
+    except OSError:
+        last = ""
+    with open(LAST_SPOKEN, "w", encoding="utf-8") as f:
+        f.write(session["session_id"])
+    if CFG["announce"] and last and last != session["session_id"]:
+        return f"From {project(session)}. "
+    return ""
+
+
+def ago(t):
+    m = int((time.time() - t) // 60)
+    return "just now" if m < 1 else f"{m} min ago" if m < 60 else f"{m // 60} h ago" if m < 1440 else f"{m // 1440} d ago"
+
+
+def take_session_arg(args):
+    """Pull "-s N" out of args: (N or None, remaining args)."""
+    if "-s" in args:
+        i = args.index("-s")
+        if i + 1 >= len(args) or not args[i + 1].isdigit():
+            fail("-s takes a session number (cc-speak sessions)")
+        return int(args[i + 1]), args[:i] + args[i + 2:]
+    return None, args
 
 
 # ---------- replay ----------
@@ -736,29 +886,41 @@ def main():
         reply = last_reply(event)
         if not reply.strip():
             return
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(LAST_REPLY, "w", encoding="utf-8") as f:  # kept for replay
-            f.write(reply)
+        session = save_session(event, reply)  # kept for replay
         with open(SCRIPT_PATH, "w", encoding="utf-8") as f:  # for the shim
             f.write(os.path.abspath(__file__))
         if kokoro_up() and find_player():
-            speak_detached(trim(clean(reply), CFG["max_chars"]))
-    elif cmd in ("replay", "sections"):
+            text = announcement(session) + trim(clean(reply), CFG["max_chars"])
+            speak_detached(text, key=session["session_id"], interrupt=False)
+    elif cmd == "prompt":  # UserPromptSubmit hook: stop only this session's speech
         try:
-            with open(LAST_REPLY, encoding="utf-8") as f:
-                reply = f.read()
-        except OSError:
-            fail("no reply saved yet")
+            sid = json.load(sys.stdin).get("session_id")
+        except ValueError:
+            sid = None
+        if sid:
+            stop_playback(sid)
+    elif cmd == "sessions":
+        tty = my_tty()
+        sessions = load_sessions()
+        if not sessions:
+            print("no reply saved yet")
+        for i, s in enumerate(sessions, 1):
+            here = "  (this tab)" if tty and s.get("tty") == tty else ""
+            words = " ".join(clean(s.get("reply", "")).split()[:8])
+            print(f"{i:2}  {project(s):<22} {ago(s.get('time', 0)):<11} {words} ...{here}")
+    elif cmd in ("replay", "sections"):
+        n, rest = take_session_arg(argv[1:])
+        reply = pick_session(n).get("reply", "")
         parts = sections(reply)
         if cmd == "sections":
             for i, (title, _) in enumerate(parts, 1):
                 print(f"{i:2}  {title}")
             return
-        if len(argv) > 1:
-            n = int(argv[1]) if argv[1].isdigit() else 0
-            if not 1 <= n <= len(parts):
+        if rest:
+            k = int(rest[0]) if rest[0].isdigit() else 0
+            if not 1 <= k <= len(parts):
                 fail(f"pick a section from 1 to {len(parts)} (cc-speak sections)")
-            reply = parts[n - 1][1]
+            reply = parts[k - 1][1]
         speak_checked(trim(clean(reply), 0))
     elif cmd == "selection":
         text = selected_text()
@@ -766,7 +928,7 @@ def main():
             fail("nothing selected")
         speak_checked(trim(clean(text), 0))
     elif cmd == "_play":
-        play(sys.stdin.read())
+        play(sys.stdin.read(), argv[1] if len(argv) > 1 else "manual")
     elif cmd == "stop":
         stop_playback()
     elif cmd == "off":
@@ -827,4 +989,4 @@ if __name__ == "__main__":
         main()
     except Exception as e:  # a hook must never break Claude Code
         print(f"cc-speak: {e}", file=sys.stderr)
-        sys.exit(0 if sys.argv[1:2] in ([], ["hook"], ["stop"]) else 1)
+        sys.exit(0 if sys.argv[1:2] in ([], ["hook"], ["prompt"], ["stop"]) else 1)
