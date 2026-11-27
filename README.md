@@ -12,6 +12,9 @@ model running on your own machine.
   prompt stops it.
 - **Replay:** hear the last reply again, one section of it, or any text you
   select on screen.
+- **Your keys, your desktop:** keyboard shortcuts for replay, reading a
+  selection and stopping, set once in a config file and generated for Hyprland,
+  Sway, i3, GNOME, KDE, macOS or Windows.
 
 Pair it with Claude Code's built-in voice dictation (`/voice`) and you can talk
 with Claude in both directions.
@@ -19,10 +22,19 @@ with Claude in both directions.
 ## Requirements
 
 - Claude Code
-- Python 3.8 or later
+- Python 3.8 or later, as `python3`
 - Docker, to run the Kokoro server
-- Linux with `mpv` for playback and `wl-clipboard` for reading a selection
-  (Wayland)
+- An audio player: `mpv` (recommended, starts speaking soonest) or `ffplay`.
+  Without either, it falls back to `afplay` on macOS or `pw-play`, `paplay` or
+  `aplay` on Linux.
+- To read a mouse selection on Linux: `wl-clipboard` (Wayland), or `xclip` or
+  `xsel` (X11)
+
+| | Status |
+|---|---|
+| Linux (Wayland and X11) | tested on Hyprland |
+| macOS | should work; install `mpv` with Homebrew for the best results |
+| Windows | experimental and untested; needs `mpv` or `ffplay` on `PATH` |
 
 ## Install
 
@@ -45,16 +57,15 @@ with Claude in both directions.
 
 3. Restart Claude Code. The next reply is read aloud.
 
-4. Optional: add a `cc-speak` command to your terminal, for replay and
-   desktop shortcuts. Run it once, after Claude Code has finished one reply
-   with the plugin installed:
+4. Optional, for replay and keyboard shortcuts: add a `cc-speak` command to your
+   terminal. Run this once:
 
    ```sh
    python3 ~/.claude/plugins/cache/cc-speak/cc-speak/*/bin/cc-speak install-cli
    ```
 
-   This writes a small `~/.local/bin/cc-speak` script that keeps working when
-   the plugin updates.
+   It writes a small `~/.local/bin/cc-speak` script that keeps working when the
+   plugin updates.
 
 ## Usage
 
@@ -66,38 +77,91 @@ which runs the command without sending anything to Claude:
 | `cc-speak replay` | read the last reply again |
 | `cc-speak sections` | list the last reply's sections, numbered |
 | `cc-speak replay 3` | read only section 3 |
-| `cc-speak selection` | read the text selected with the mouse, or else the clipboard |
+| `cc-speak selection` | read the selected text, or else the clipboard |
 | `cc-speak stop` | stop speaking |
 | `cc-speak off` / `on` | turn the automatic reading off or on |
-| `cc-speak status` | show whether it is on and Kokoro is reachable |
+| `cc-speak status` | show whether it is on, Kokoro, the player and your desktop |
 | `cc-speak say "text"` | read any text, cleaned up the same way |
 
 Stopping the Kokoro container also stops the reading: the hook stays silent when
 Kokoro is not reachable.
 
-### Desktop shortcuts
+## Keyboard shortcuts
 
-Bind keys to these commands in your desktop's shortcut settings. For example,
-in Hyprland:
+Three actions can have a shortcut. The defaults:
 
+| Action | Default | "super" is the Windows key, or Command on macOS |
+|---|---|---|
+| Read the selection | `super+alt+r` | |
+| Replay the last reply | `super+ctrl+r` | |
+| Stop | `super+alt+escape` | |
+
+See what they look like for your desktop:
+
+```sh
+cc-speak shortcuts
 ```
-bind = SUPER ALT, R, exec, ~/.local/bin/cc-speak selection
-bind = SUPER CTRL, R, exec, ~/.local/bin/cc-speak replay
-bind = SUPER ALT, ESCAPE, exec, ~/.local/bin/cc-speak stop
+
+It detects your desktop and prints ready-to-use bindings. Pick another with
+`--desktop hyprland-lua | hyprland | sway | i3 | gnome | kde | macos | windows`.
+
+Where it can be done safely, it also installs them:
+
+```sh
+cc-speak shortcuts --install   # Hyprland, Sway, i3, GNOME
+cc-speak shortcuts --remove    # undo it
 ```
+
+- **Hyprland, Sway, i3:** writes its own file next to your config (for example
+  `~/.config/hypr/cc-speak.conf`) and adds one `source` or `include` line to your
+  main config. `--remove` deletes both, leaving your config as it was.
+- **GNOME:** adds them as custom shortcuts in Settings, next to any you already
+  have.
+- **KDE Plasma:** prints what to enter in System Settings > Keyboard >
+  Shortcuts.
+- **macOS:** prints lines for [Hammerspoon](https://www.hammerspoon.org) or
+  [skhd](https://github.com/koekeishiya/skhd).
+- **Windows:** prints an [AutoHotkey](https://www.autohotkey.com) v2 script.
+
+macOS and Windows have no mouse selection, so "read the selection" reads the
+clipboard there: copy the text first.
+
+### Change the keys
+
+```sh
+cc-speak config init    # writes ~/.config/cc-speak/config.json
+```
+
+Edit the `shortcuts` part, then run `cc-speak shortcuts --install` again (or
+re-copy the printed lines):
+
+```json
+"shortcuts": {
+  "selection": "ctrl+alt+s",
+  "replay": "ctrl+alt+r",
+  "stop": ""
+}
+```
+
+A shortcut is modifiers (`super`, `ctrl`, `alt`, `shift`) plus one key: a letter,
+a digit, `f1` to `f12`, or `escape`, `space`, `period`, `comma`, `slash`,
+`return`, `tab`, `backspace`, `delete`. An empty value turns that shortcut off.
 
 ## Settings
 
-Set these as environment variables, or in the `env` block of
-`~/.claude/settings.json`:
+All settings live in `~/.config/cc-speak/config.json`. Environment variables
+override the file, which is handy for one session:
 
-| Variable | Default | |
-|---|---|---|
-| `CC_SPEAK_URL` | `http://127.0.0.1:8880` | Kokoro-FastAPI address |
-| `CC_SPEAK_VOICE` | `af_heart` | any Kokoro voice, e.g. `af_bella`, `am_michael`, `bf_emma` |
-| `CC_SPEAK_SPEED` | `1.0` | e.g. `0.9` for slower speech |
-| `CC_SPEAK_MAX_CHARS` | `0` | stop near this many characters; `0` reads the whole reply |
-| `CC_SPEAK` | `1` | `0` turns it off for one session, e.g. for `claude -p` scripts |
+| Setting | Variable | Default | |
+|---|---|---|---|
+| `url` | `CC_SPEAK_URL` | `http://127.0.0.1:8880` | Kokoro-FastAPI address |
+| `voice` | `CC_SPEAK_VOICE` | `af_heart` | any Kokoro voice, e.g. `af_bella`, `am_michael`, `bf_emma` |
+| `speed` | `CC_SPEAK_SPEED` | `1.0` | e.g. `0.9` for slower speech |
+| `max_chars` | `CC_SPEAK_MAX_CHARS` | `0` | stop near this many characters; `0` reads the whole reply |
+| | `CC_SPEAK` | `1` | `0` turns the hook off for one session, e.g. for `claude -p` scripts |
+
+Prefer the config file over Claude Code's `env` settings: keyboard shortcuts run
+outside Claude Code and only see the file.
 
 List the voices with `curl -s http://127.0.0.1:8880/v1/audio/voices`.
 
@@ -105,10 +169,10 @@ List the voices with `curl -s http://127.0.0.1:8880/v1/audio/voices`.
 
 The plugin adds two hooks. When Claude finishes a reply, the `Stop` hook gets
 its text, removes what does not make sense spoken, and starts a background
-process that streams MP3 from Kokoro-FastAPI into `mpv`. The hook returns at
-once, so Claude Code never waits. When you send a prompt, the `UserPromptSubmit`
-hook stops any playback still running. The last reply is kept in
-`~/.local/state/cc-speak/` for replay.
+process that streams audio from Kokoro-FastAPI into the player. The hook returns
+at once, so Claude Code never waits. When you send a prompt, the
+`UserPromptSubmit` hook stops any playback still running. The last reply is kept
+in `~/.local/state/cc-speak/` for replay.
 
 ## License
 
