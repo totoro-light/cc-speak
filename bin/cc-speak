@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""cc-speak: read Claude Code's replies aloud with a local Kokoro TTS server.
+
+Plugin hooks (hooks/hooks.json):
+  Stop: "cc-speak hook" speaks the reply that just finished
+  UserPromptSubmit: "cc-speak stop" cuts playback when you send the next prompt
+
+By hand (a terminal, a desktop shortcut, or "! cc-speak replay" in Claude Code):
+  cc-speak replay        the last reply again, in full
+  cc-speak sections      list the last reply's sections, numbered
+  cc-speak replay N      only section N
+  cc-speak selection     the text selected with the mouse (else the clipboard)
+  cc-speak stop | on | off | status | say TEXT
+  cc-speak install-cli   put a cc-speak command in ~/.local/bin
+
+Kokoro runs as Kokoro-FastAPI, for example
+  docker run -d --name kokoro -p 127.0.0.1:8880:8880 ghcr.io/remsky/kokoro-fastapi-cpu
+When it is not running the hook does nothing, so stopping the container is also
+an off switch. Speech is generated on this machine: no tokens, and no audio or
+text leaves it.
+
+What gets spoken is a cleaned-up reply: code blocks, tables, URLs and markdown
+are dropped and paths shrink to their file name.
+
+Environment (set in settings.json "env" or the shell):
+  CC_SPEAK_URL        default http://127.0.0.1:8880
+  CC_SPEAK_VOICE      default af_heart
+  CC_SPEAK_SPEED      default 1.0
+  CC_SPEAK_MAX_CHARS  default 0, the whole reply; N stops near N characters
+  CC_SPEAK=0          disable for one session, e.g. CC_SPEAK=0 claude -p ...
+"""
+
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+URL = os.environ.get("CC_SPEAK_URL", "http://127.0.0.1:8880").rstrip("/")
+VOICE = os.environ.get("CC_SPEAK_VOICE", "af_heart")
+SPEED = float(os.environ.get("CC_SPEAK_SPEED", "1.0"))
+MAX_CHARS = int(os.environ.get("CC_SPEAK_MAX_CHARS", "0"))
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "cc-speak"
+)
+OFF_FLAG = os.path.join(STATE_DIR, "off")
+LAST_REPLY = os.path.join(STATE_DIR, "last-reply.md")
+SCRIPT_PATH = os.path.join(STATE_DIR, "script-path")  # where the plugin lives now
+RUN_DIR = os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR
+PID_FILE = os.path.join(RUN_DIR, "cc-speak.pid")
+CLI = os.path.expanduser("~/.local/bin/cc-speak")
+
+# The plugin's directory changes with each version, so the ~/.local/bin command
+# is a small shim that runs whatever path the hook last recorded.
+SHIM = """#!/bin/sh
+# Installed by "cc-speak install-cli". Runs the cc-speak plugin script
+# at the path its hook last recorded, so it keeps working across plugin updates.
+script="$(cat "{state}" 2>/dev/null)"
+if [ -z "$script" ] || [ ! -f "$script" ]; then
+  echo "cc-speak: plugin not found yet; finish one Claude Code reply first" >&2
+  exit 1
+fi
+exec python3 "$script" "$@"
+"""
+
+
+# ---------- text cleanup ----------
+
+def _inline_code(m):
+    s = m.group(1).strip()
+    if re.match(r"^[\w.~-]*/[\w./~-]+$", s):  # a path: speak only its last part
+        s = s.rstrip("/").rsplit("/", 1)[-1]
+    if len(s) > 40 or re.search(r"[{}();=<>|$\\]", s):  # code, not a word
+        return ""
+    return s
+
+
+HEAD = "\ue000"  # marks a heading-like unit, so a trim never ends on one
+
+
+def clean(text):
+    t = text
+    t = re.sub(r"```.*?(```|\Z)", "\n", t, flags=re.S)          # code blocks
+    t = re.sub(r"^\s{0,3}#{1,6}\s*", HEAD, t, flags=re.M)       # headings
+    t = re.sub(r"^\s*\*\*([^*\n]+)\*\*:?\s*$", HEAD + r"\1", t, flags=re.M)  # bold-only lines
+    t = re.sub(r"^\s*\|.*$", "", t, flags=re.M)                 # table rows
+    t = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", t)                  # images
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)              # links -> text
+    t = re.sub(r"https?://\S+", "", t)                          # bare URLs
+    t = re.sub(r"`([^`\n]+)`", _inline_code, t)                 # inline code
+    t = re.sub(r"(?<![\w/])(?:~|\.{1,2})?/?(?:[\w.-]+/)+([\w.-]+)", r"\1", t)  # bare paths
+    t = re.sub(r"\b[\w.-]+:(\d+)\b", lambda m: m.group(0).split(":")[0], t)    # file:line
+    t = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", t, flags=re.M)   # list markers
+    t = re.sub(r"^\s*>\s?", "", t, flags=re.M)                  # quotes
+    t = re.sub(r"(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1", r"\2", t)  # bold/italic
+    t = t.replace("&", " and ")
+    t = re.sub(r"[*#`|<>]", " ", t)
+
+    # One sentence-ish unit per line, so each list item gets a pause
+    units = []
+    for line in t.splitlines():
+        head = line.lstrip().startswith(HEAD)
+        line = re.sub(r"\s+", " ", line.replace(HEAD, "")).strip(" :")
+        if not line:
+            continue
+        if line[-1] not in ".!?":
+            line += "."
+        units.append(HEAD + line if head else line)
+    return "\n".join(units)
+
+
+def trim(text, limit):
+    """Cut to about `limit` characters at a sentence end, never right after a heading."""
+    units = text.split("\n")
+    if limit > 0 and len(" ".join(units)) > limit:
+        kept, size = [], 0
+        for u in units:
+            if size + len(u) > limit:
+                if not kept:  # one huge unit: cut it at a sentence end
+                    cut = u[:limit]
+                    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+                    kept.append(cut[: end + 1] if end > 0 else cut.rsplit(" ", 1)[0] + ".")
+                break
+            kept.append(u)
+            size += len(u) + 1
+        while kept and kept[-1].startswith(HEAD):
+            kept.pop()
+        units = kept + ["The rest is on screen."]
+    return " ".join(u.replace(HEAD, "") for u in units)
+
+
+# ---------- the reply ----------
+
+def last_reply(event):
+    msg = event.get("last_assistant_message")
+    if isinstance(msg, str) and msg.strip():
+        return msg
+    # Older versions: read the transcript, text blocks of the last assistant turn
+    path = event.get("transcript_path")
+    if not path or not os.path.exists(path):
+        return ""
+    texts = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            content = (e.get("message") or {}).get("content")
+            if e.get("type") == "user" and not (
+                isinstance(content, list) and all(c.get("type") == "tool_result" for c in content)
+            ):
+                texts = []  # a real prompt starts a new turn
+            elif e.get("type") == "assistant" and isinstance(content, list):
+                texts += [c.get("text", "") for c in content if c.get("type") == "text"]
+    return "\n\n".join(texts)
+
+
+# ---------- playback ----------
+
+def kokoro_up():
+    u = urllib.parse.urlsplit(URL)
+    try:
+        with socket.create_connection((u.hostname, u.port or 80), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def stop_playback():
+    try:
+        with open(PID_FILE) as f:
+            pgid = int(f.read().strip())
+        os.killpg(pgid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    try:
+        os.remove(PID_FILE)
+    except OSError:
+        pass
+
+
+def play(text):
+    """Stream Kokoro's MP3 into mpv. Runs in its own detached process group."""
+    body = json.dumps({
+        "model": "kokoro", "input": text, "voice": VOICE, "speed": SPEED,
+        "response_format": "mp3", "stream": True,
+    }).encode()
+    req = urllib.request.Request(
+        URL + "/v1/audio/speech", data=body, headers={"Content-Type": "application/json"}
+    )
+    player = subprocess.Popen(
+        ["mpv", "--no-terminal", "--no-video", "--really-quiet", "-"],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            while chunk := r.read(8192):
+                player.stdin.write(chunk)
+    except (OSError, BrokenPipeError):
+        pass
+    finally:
+        try:
+            player.stdin.close()
+        except OSError:
+            pass
+        player.wait()
+        try:
+            with open(PID_FILE) as f:
+                if int(f.read().strip()) == os.getpgid(0):
+                    os.remove(PID_FILE)
+        except (OSError, ValueError):
+            pass
+
+
+def speak_detached(text):
+    """Start playback in the background and return at once, so Claude Code never waits."""
+    stop_playback()
+    os.makedirs(RUN_DIR, exist_ok=True)
+    child = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_play"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    with open(PID_FILE, "w") as f:
+        f.write(str(child.pid))  # session leader: its pid is the process group id
+    child.stdin.write(text.encode())
+    child.stdin.close()
+
+
+# ---------- replay and selection ----------
+
+def sections(reply):
+    """Split a reply at headings and bold-only lines: [(title, markdown), ...]."""
+    parts, title, body = [], None, []
+    for line in reply.splitlines():
+        m = re.match(r"^\s{0,3}#{1,6}\s+(.*)$", line) or re.match(r"^\s*\*\*([^*]+)\*\*:?\s*$", line)
+        if m:
+            if "".join(body[1 if title else 0:]).strip():  # skip a heading with nothing under it
+                parts.append((title, "\n".join(body)))
+            title, body = m.group(1).strip(), [line]
+        else:
+            body.append(line)
+    if "".join(body[1 if title else 0:]).strip():
+        parts.append((title, "\n".join(body)))
+    # Untitled opening: name it by its first words
+    return [
+        (t or "(start) " + " ".join(clean(b).split()[:8]) + " ...", b) for t, b in parts
+    ]
+
+
+def clipboard(*flags):
+    try:
+        return subprocess.run(
+            ["wl-paste", "--no-newline", *flags], capture_output=True, text=True, timeout=2
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def fail(msg):
+    """Report a problem in the terminal, and as a desktop notification for key presses."""
+    print(f"cc-speak: {msg}", file=sys.stderr)
+    if not sys.stdout.isatty():
+        subprocess.run(["notify-send", "-a", "cc-speak", "cc-speak", msg], check=False)
+    sys.exit(1)
+
+
+def speak_checked(text):
+    if not kokoro_up():
+        fail(f"Kokoro is not running at {URL}; start its container")
+    if text:
+        speak_detached(text)
+
+
+# ---------- commands ----------
+
+def enabled():
+    return os.environ.get("CC_SPEAK", "1") != "0" and not os.path.exists(OFF_FLAG)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "hook"
+
+    if cmd == "hook":  # Stop hook: JSON event on stdin
+        try:
+            event = json.load(sys.stdin)
+        except ValueError:
+            return
+        if not enabled():
+            return
+        reply = last_reply(event)
+        if not reply.strip():
+            return
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LAST_REPLY, "w", encoding="utf-8") as f:  # kept for replay
+            f.write(reply)
+        with open(SCRIPT_PATH, "w", encoding="utf-8") as f:  # for the shim
+            f.write(os.path.abspath(__file__))
+        if kokoro_up():
+            speak_detached(trim(clean(reply), MAX_CHARS))
+    elif cmd in ("replay", "sections"):
+        try:
+            with open(LAST_REPLY, encoding="utf-8") as f:
+                reply = f.read()
+        except OSError:
+            fail("no reply saved yet")
+        parts = sections(reply)
+        if cmd == "sections":
+            for i, (title, _) in enumerate(parts, 1):
+                print(f"{i:2}  {title}")
+            return
+        if len(sys.argv) > 2:
+            n = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
+            if not 1 <= n <= len(parts):
+                fail(f"pick a section from 1 to {len(parts)} (cc-speak sections)")
+            reply = parts[n - 1][1]
+        speak_checked(trim(clean(reply), 0))
+    elif cmd == "selection":
+        text = clipboard("--primary") or clipboard()
+        if not text.strip():
+            fail("nothing selected")
+        speak_checked(trim(clean(text), 0))
+    elif cmd == "install-cli":
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(SCRIPT_PATH, "w", encoding="utf-8") as f:
+            f.write(os.path.abspath(__file__))
+        os.makedirs(os.path.dirname(CLI), exist_ok=True)
+        if os.path.islink(CLI):
+            os.remove(CLI)
+        with open(CLI, "w", encoding="utf-8") as f:
+            f.write(SHIM.format(state=SCRIPT_PATH))
+        os.chmod(CLI, 0o755)
+        print(f"installed {CLI}")
+        if os.path.dirname(CLI) not in os.environ.get("PATH", "").split(os.pathsep):
+            print(f"note: {os.path.dirname(CLI)} is not on your PATH")
+    elif cmd == "_play":
+        play(sys.stdin.read())
+    elif cmd == "stop":
+        stop_playback()
+    elif cmd == "off":
+        os.makedirs(STATE_DIR, exist_ok=True)
+        open(OFF_FLAG, "w").close()
+        stop_playback()
+        print("cc-speak: off")
+    elif cmd == "on":
+        try:
+            os.remove(OFF_FLAG)
+        except OSError:
+            pass
+        print("cc-speak: on" + ("" if kokoro_up() else f" (but Kokoro is not reachable at {URL}; start its container)"))
+    elif cmd == "status":
+        print("cc-speak:", "on" if enabled() else "off")
+        print("Kokoro:", "up" if kokoro_up() else f"down ({URL})")
+    elif cmd == "say":  # test: cc-speak say "some **markdown**"
+        text = trim(clean(" ".join(sys.argv[2:]) or sys.stdin.read()), MAX_CHARS)
+        print(text)
+        if kokoro_up():
+            speak_detached(text)
+    else:
+        print(__doc__.split("\n\n")[2], file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # a hook must never break Claude Code
+        print(f"cc-speak: {e}", file=sys.stderr)

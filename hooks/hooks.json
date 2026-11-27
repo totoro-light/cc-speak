@@ -1,0 +1,27 @@
+{
+  "description": "Speaks each finished reply through a local Kokoro TTS server, in the background. Sending the next prompt stops playback. Does nothing when Kokoro is not running.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/cc-speak\" hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/cc-speak\" stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

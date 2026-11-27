@@ -1,0 +1,12 @@
+{
+  "name": "cc-speak",
+  "version": "0.1.0",
+  "description": "Read Claude Code's replies aloud with a local Kokoro TTS server. No tokens, nothing leaves your machine. Replay the last reply or one section of it, or read any selected text.",
+  "author": {
+    "name": "ethanstark.mars"
+  },
+  "homepage": "https://github.com/totoro-light/cc-speak",
+  "repository": "https://github.com/totoro-light/cc-speak",
+  "license": "MIT",
+  "keywords": ["tts", "text-to-speech", "voice", "kokoro", "accessibility", "read-aloud"]
+}
