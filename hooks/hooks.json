@@ -1,6 +1,17 @@
 {
-  "description": "Speaks each finished reply through a local Kokoro TTS server, in the background. Sending a prompt stops that session's speech; replies from different sessions take turns. Does nothing when Kokoro is not running.",
+  "description": "Speaks each finished reply through a local Kokoro TTS server, in the background. Sending a prompt stops that session's speech; replies from different sessions take turns. Does nothing when Kokoro is not running. At session start it adds the cc-speak command to ~/.local/bin if it is missing and was never removed.",
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/cc-speak\" session-start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

@@ -59,15 +59,19 @@ with Claude in both directions.
 
 3. Restart Claude Code. The next reply is read aloud.
 
-4. Optional, for replay and keyboard shortcuts: add a `cc-speak` command to your
-   terminal. Run this once:
+When Claude Code starts with the plugin enabled, it also adds a `cc-speak`
+command for replay and keyboard shortcuts: a small `~/.local/bin/cc-speak` script
+that keeps working when the plugin updates. This happens on every machine the
+plugin is enabled on, including one that gets your `~/.claude/settings.json`
+synced from another.
 
-   ```sh
-   python3 ~/.claude/plugins/cache/cc-speak/cc-speak/*/bin/cc-speak install-cli
-   ```
-
-   It writes a small `~/.local/bin/cc-speak` script that keeps working when the
-   plugin updates.
+- It never replaces a file of yours already at that path.
+- Delete the script to remove the command: the plugin will not put it back.
+  To bring it back later, run
+  `python3 ~/.claude/plugins/cache/cc-speak/cc-speak/*/bin/cc-speak install-cli`.
+- If `~/.local/bin` is not on your `PATH`, the keyboard shortcuts still work, as
+  they use the full path. In a terminal, type `~/.local/bin/cc-speak` or add the
+  folder to `PATH`.
 
 ## Usage
 
@@ -186,7 +190,9 @@ List the voices with `curl -s http://127.0.0.1:8880/v1/audio/voices`.
 
 ## How it works
 
-The plugin adds two hooks. When Claude finishes a reply, the `Stop` hook gets
+The plugin adds three hooks. When a session starts, the `SessionStart` hook
+records where the plugin is, for the `cc-speak` command, and adds that command
+if it is missing (see Install). When Claude finishes a reply, the `Stop` hook gets
 its text, removes what does not make sense spoken, and starts a background
 process that streams audio from Kokoro-FastAPI into the player. The hook returns
 at once, so Claude Code never waits. When you send a prompt, the

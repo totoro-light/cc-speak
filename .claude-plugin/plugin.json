@@ -1,6 +1,6 @@
 {
   "name": "cc-speak",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Read Claude Code's replies aloud with a local Kokoro TTS server. No tokens, nothing leaves your machine. Replay the last reply or one section of it, read any selected text, with keyboard shortcuts for Linux desktops, macOS and Windows.",
   "author": {
     "name": "ethanstark.mars"

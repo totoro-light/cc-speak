@@ -2,6 +2,8 @@
 """cc-speak: read Claude Code's replies aloud with a local Kokoro TTS server.
 
 Plugin hooks (hooks/hooks.json):
+  SessionStart: "cc-speak session-start" records where the plugin is, and adds
+    the cc-speak command to ~/.local/bin unless you removed it
   Stop: "cc-speak hook" speaks the reply that just finished
   UserPromptSubmit: "cc-speak prompt" stops that session's speech when you send a prompt
 
@@ -56,6 +58,7 @@ OFF_FLAG = os.path.join(STATE_DIR, "off")
 SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")  # last reply of each Claude Code session
 LAST_SPOKEN = os.path.join(STATE_DIR, "last-spoken")  # session the last automatic reading came from
 SCRIPT_PATH = os.path.join(STATE_DIR, "script-path")  # where the plugin lives now
+CLI_MARKER = os.path.join(STATE_DIR, "cli-installed")  # the shim was put in place once
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR
 PLAY_DIR = os.path.join(RUN_DIR, "cc-speak-playing")  # one pid file per source of speech
 LOCK_FILE = os.path.join(RUN_DIR, "cc-speak.lock")  # replies from different sessions take turns
@@ -104,21 +107,28 @@ def load_config():
 CFG = load_config()
 
 # The plugin's directory changes with each version, so the ~/.local/bin command
-# is a small shim that runs whatever path the hook last recorded.
+# is a small shim that runs whatever path the hooks last recorded. Every shim,
+# old or new, carries this tag, so we can tell ours from a file the user put there.
+SHIM_TAG = 'Installed by "cc-speak install-cli"'
+
 SHIM_SH = """#!/bin/sh
-# Installed by "cc-speak install-cli". Runs the cc-speak plugin script at the
-# path its hook last recorded, so it keeps working across plugin updates.
+# Installed by "cc-speak install-cli" or when Claude Code started. Runs the
+# cc-speak plugin script at the path its hooks last recorded, so it keeps working
+# across plugin updates. Delete this file to remove the command for good; the
+# plugin script's "install-cli" command brings it back.
 script="$(cat "{state}" 2>/dev/null)"
 if [ -z "$script" ] || [ ! -f "$script" ]; then
-  echo "cc-speak: plugin not found yet; finish one Claude Code reply first" >&2
+  echo "cc-speak: plugin not found; start Claude Code once with the plugin enabled" >&2
   exit 1
 fi
 exec python3 "$script" "$@"
 """
 
 SHIM_CMD = """@echo off
-rem Installed by "cc-speak install-cli". Runs the cc-speak plugin script at the
-rem path its hook last recorded, so it keeps working across plugin updates.
+rem Installed by "cc-speak install-cli" or when Claude Code started. Runs the
+rem cc-speak plugin script at the path its hooks last recorded, so it keeps working
+rem across plugin updates. Delete this file to remove the command for good; the
+rem plugin script's "install-cli" command brings it back.
 set /p CC_SPEAK_SCRIPT=<"{state}"
 python "%CC_SPEAK_SCRIPT%" %*
 """
@@ -742,16 +752,70 @@ def show_shortcuts(desktop):
     print(f"\nChange the keys in {CONFIG_FILE} (\"cc-speak config init\" creates it).")
 
 
+def write_atomic(path, text, mode=None):
+    """Write via a temporary file, so sessions starting together never leave half a file."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".cc-speak-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def record_script_path():
+    """Tell the shim where the plugin lives now; the path changes with each version."""
+    here = os.path.abspath(__file__)
+    try:
+        with open(SCRIPT_PATH, encoding="utf-8") as f:
+            if f.read() == here:
+                return
+    except OSError:
+        pass
+    os.makedirs(STATE_DIR, exist_ok=True)
+    write_atomic(SCRIPT_PATH, here)
+
+
+def is_our_shim(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return SHIM_TAG in f.read(4096)
+    except OSError:
+        return False
+
+
+def ensure_cli():
+    """Put the cc-speak command in place on a machine that has none, from the hooks.
+
+    Only once: if the shim was installed before and is gone now, it was removed on
+    purpose and stays removed. A file we did not write is never replaced. Silent,
+    and never fails: a hook must not break over an optional command."""
+    try:
+        if os.path.exists(CLI_MARKER):
+            return
+        if os.path.lexists(CLI):
+            if not os.path.islink(CLI) and is_our_shim(CLI):  # from "install-cli" before this check existed
+                open(CLI_MARKER, "w").close()
+            return
+        install_cli(quiet=True)
+    except OSError:
+        pass
+
+
 def install_cli(quiet=False):
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(SCRIPT_PATH, "w", encoding="utf-8") as f:
-        f.write(os.path.abspath(__file__))
+    record_script_path()
     os.makedirs(os.path.dirname(CLI), exist_ok=True)
     if os.path.islink(CLI):
         os.remove(CLI)
-    with open(CLI, "w", encoding="utf-8") as f:
-        f.write((SHIM_CMD if IS_WIN else SHIM_SH).format(state=SCRIPT_PATH))
-    os.chmod(CLI, 0o755)
+    write_atomic(CLI, (SHIM_CMD if IS_WIN else SHIM_SH).format(state=SCRIPT_PATH), 0o755)
+    open(CLI_MARKER, "w").close()
     if not quiet:
         print(f"installed {CLI}")
         if os.path.dirname(CLI) not in os.environ.get("PATH", "").split(os.pathsep):
@@ -876,7 +940,10 @@ def main():
         return
     cmd = argv[0]
 
-    if cmd == "hook":  # Stop hook: JSON event on stdin
+    if cmd == "session-start":  # SessionStart hook: silent, its output would reach Claude
+        record_script_path()
+        ensure_cli()
+    elif cmd == "hook":  # Stop hook: JSON event on stdin
         try:
             event = json.load(sys.stdin)
         except ValueError:
@@ -887,11 +954,11 @@ def main():
         if not reply.strip():
             return
         session = save_session(event, reply)  # kept for replay
-        with open(SCRIPT_PATH, "w", encoding="utf-8") as f:  # for the shim
-            f.write(os.path.abspath(__file__))
+        record_script_path()  # for the shim
         if kokoro_up() and find_player():
             text = announcement(session) + trim(clean(reply), CFG["max_chars"])
             speak_detached(text, key=session["session_id"], interrupt=False)
+        ensure_cli()  # in case the plugin was enabled after this session started
     elif cmd == "prompt":  # UserPromptSubmit hook: stop only this session's speech
         try:
             sid = json.load(sys.stdin).get("session_id")
@@ -989,4 +1056,4 @@ if __name__ == "__main__":
         main()
     except Exception as e:  # a hook must never break Claude Code
         print(f"cc-speak: {e}", file=sys.stderr)
-        sys.exit(0 if sys.argv[1:2] in ([], ["hook"], ["prompt"], ["stop"]) else 1)
+        sys.exit(0 if sys.argv[1:2] in ([], ["hook"], ["prompt"], ["session-start"], ["stop"]) else 1)
