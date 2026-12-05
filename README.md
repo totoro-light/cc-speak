@@ -9,7 +9,7 @@ model running on your own machine.
 - **Only the parts worth hearing:** code blocks, tables, URLs and markdown
   symbols are skipped, and file paths are shortened to file names.
 - **Never in the way:** playback runs in the background, and sending your next
-  prompt stops it.
+  prompt stops it (or, with `"on_prompt": "keep"`, lets it finish).
 - **Several tabs:** each Claude Code session keeps its own reply. Replies from
   different tabs take turns instead of talking over each other.
 - **Replay:** hear the last reply again, one section of it, or any text you
@@ -105,6 +105,10 @@ in:
 - When two tabs finish at about the same time, the second reply waits for the
   first to end. A new reply in the same tab replaces that tab's earlier one.
 - Sending a prompt stops only that tab's speech. `cc-speak stop` stops everything.
+- To keep listening while you type the next prompt, set `"on_prompt": "keep"` in
+  the config file: the reading plays to the end, and the tab's next reply waits
+  for it instead of replacing it. `cc-speak stop` still stops everything,
+  waiting replies included.
 - When the reading switches to another session, it first says the
   project folder's name, such as "From my-app." Set `"announce": false` in the config file to turn that off.
 
@@ -181,6 +185,7 @@ override the file, which is handy for one session:
 | `speed` | `CC_SPEAK_SPEED` | `1.0` | e.g. `0.9` for slower speech |
 | `max_chars` | `CC_SPEAK_MAX_CHARS` | `0` | stop near this many characters; `0` reads the whole reply |
 | `announce` | | `true` | say the project name ("From my-app.") when the reading switches to another session |
+| `on_prompt` | | `stop` | `stop`: sending a prompt stops that tab's reading. `keep`: it plays to the end, and the tab's next reply waits for it |
 | | `CC_SPEAK` | `1` | `0` turns the hook off for one session, e.g. for `claude -p` scripts |
 
 Prefer the config file over Claude Code's `env` settings: keyboard shortcuts run
@@ -196,8 +201,9 @@ if it is missing (see Install). When Claude finishes a reply, the `Stop` hook ge
 its text, removes what does not make sense spoken, and starts a background
 process that streams audio from Kokoro-FastAPI into the player. The hook returns
 at once, so Claude Code never waits. When you send a prompt, the
-`UserPromptSubmit` hook stops that session's playback. A lock makes replies
-from different sessions take turns. Each session's last reply is kept in
+`UserPromptSubmit` hook stops that session's playback (unless `on_prompt` is
+`keep`). A lock makes replies take turns: from different sessions always, and
+from the same session too with `keep`. Each session's last reply is kept in
 `~/.local/state/cc-speak/sessions/` for replay, for a week.
 
 ## License
